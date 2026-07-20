@@ -1,4 +1,6 @@
-letsencrypt
-data
-*secret*
-*.env
+# Large database backups (exceeds GitHub file size limit)
+immich/immich_backup_20260506.sql
+
+# Docker runtime data directories with root ownership
+forge/gitea/postgres_data/
+forge/gitea/data/ssh/
