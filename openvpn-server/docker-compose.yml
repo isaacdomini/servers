@@ -1,0 +1,20 @@
+version: '3.8'
+
+services:
+  openvpn:
+    image: kylemanna/openvpn
+    container_name: openvpn-server
+    ports:
+      # The standard OpenVPN port
+      - "1194:1194/udp"
+    volumes:
+      # This named volume will persist all generated config and keys
+      - ovpn-data:/etc/openvpn
+    cap_add:
+      # Required to modify network settings
+      - NET_ADMIN
+    restart: unless-stopped
+
+volumes:
+  # Define the named volume
+  ovpn-data:
