@@ -1,0 +1,45 @@
+---
+
+# This is an example complete example docker-compose.yml
+# file for a linuxserver.io based BookStack setup
+# using the linuxserver.io MariaDB conatiner.
+
+# ENSURE YOU PAY ATTENTION TO ALL COMMENTS BELOW.
+# Many of the values are just examples, and you WILL
+# have to make changes to suit your environment.
+
+# These containers are maintained by the linuxserver.io
+# team, not the official BookStack project.
+
+# For non-commented options, refer to the linuxserver documentation: 
+# https://docs.linuxserver.io/images/docker-bookstack/#environment-variables-e
+
+services:
+
+  # The container for BookStack itself
+  bookstack:
+    # You should update the version here to match the latest
+    # release of BookStack: https://github.com/BookStackApp/BookStack/releases
+    # You'll change this when wanting to update the version of BookStack used.
+    image: lscr.io/linuxserver/bookstack:version-v25.02
+    container_name: bookstack
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+      - APP_URL=${APP_URL}
+      - APP_KEY=${APP_KEY}
+      - DB_HOST=${DB_HOST}
+      - DB_PORT=${DB_PORT}
+      - DB_USERNAME=${DB_USERNAME}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_DATABASE=${DB_DATABASE}
+      - AUTH_METHOD=${AUTH_METHOD}
+      - AUTH_AUTO_INITIATE=${AUTH_AUTO_INITIATE}
+      - OIDC_NAME=${OIDC_NAME}
+      - OIDC_DISPLAY_NAME_CLAIMS=${OIDC_DISPLAY_NAME_CLAIMS}
+      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID}
+      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET}
+      - OIDC_ISSUER=${OIDC_ISSUER}
+      - OIDC_ISSUER_DISCOVER=${OIDC_ISSUER_DISCOVER}
+      - OIDC_END_SESSION_ENDPOINT=${OIDC_END_SESSION_ENDPOINT}
