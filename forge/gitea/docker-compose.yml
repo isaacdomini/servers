@@ -1,0 +1,34 @@
+version: "3"
+
+services:
+  gitea:
+    image: gitea/gitea:latest
+    container_name: gitea
+    restart: always
+    environment:
+      - ENABLE_AUTO_REGISTRATION=true
+      - USER_UID=1000
+      - USER_GID=1000
+      - DB_TYPE=postgres
+      - DB_HOST=db:5432
+      - DB_NAME=gitea
+      - DB_USER=gitea
+      - DB_PASS=${PG_PASS} # Change this to a strong password
+    volumes:
+      - /mnt/data/forge/gitea/data:/data
+    ports:
+      - "3000:3000" # Gitea web interface
+      - "2222:22"   # Gitea SSH access (internal port 22)
+    depends_on:
+      - db
+
+  db:
+    image: postgres:latest
+    container_name: gitea_db
+    restart: always
+    environment:
+      - POSTGRES_DB=gitea
+      - POSTGRES_USER=gitea
+      - POSTGRES_PASSWORD=${PG_PASS} # Must match DB_PASS in Gitea service
+    volumes:
+      - /mnt/data/forge/gitea/postgres_data:/var/lib/postgresql/data
