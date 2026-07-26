@@ -1,0 +1,78 @@
+version: '3.7'
+services:
+  web:
+    image: 'gitlab/gitlab-ee:latest'
+    restart: always
+    hostname: 'lab.quantnexus.tesarsoft.com'
+    container_name: gitlab-ee
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        # --- Start of your OIDC Configuration ---
+        gitlab_rails['omniauth_allow_single_sign_on'] = ['openid_connect']
+        gitlab_rails['omniauth_sync_email_from_provider'] = 'openid_connect'
+        gitlab_rails['omniauth_sync_profile_from_provider'] = ['openid_connect']
+        gitlab_rails['omniauth_sync_profile_attributes'] = ['email']
+        gitlab_rails['omniauth_auto_sign_in_with_provider'] = 'openid_connect'
+        gitlab_rails['omniauth_block_auto_created_users'] = false
+        gitlab_rails['omniauth_auto_link_user'] = ['openid_connect']
+        gitlab_rails['omniauth_providers'] = [
+          {
+            name: 'openid_connect',
+            label: 'QuantNexus OIDC Login', # This is the text on the login button
+            args: {
+              name: 'openid_connect',
+              scope: ['openid','profile','email'],
+              response_type: 'code',
+              issuer: 'https://auth.quantnexus.tesarsoft.com/application/o/gitlab/',
+              discovery: true,
+              client_auth_method: 'query',
+              uid_field: 'preferred_username',
+              send_scope_to_token_endpoint: 'true',
+              pkce: true,
+              client_options: {
+                identifier: '${OIDC_CLIENT_ID}',
+                secret: '${OIDC_CLIENT_SECRET}',
+                redirect_uri: 'https://lab.quantnexus.tesarsoft.com/users/auth/openid_connect/callback'
+              }
+            }
+          }
+        ]
+        # --- End of your OIDC Configuration ---
+
+        # Tell GitLab it's behind a proxy that handles SSL
+        external_url 'https://lab.quantnexus.tesarsoft.com'
+        nginx['listen_https'] = false
+        nginx['listen_port'] = 80
+        nginx['proxy_set_headers'] = {
+         'X-Forwarded-Proto' => 'https',
+         'X-Forwarded-Ssl' => 'on'
+        }
+
+        # Opt-in to printing the initial root password to the logs
+        gitlab_rails['display_initial_root_password'] = true
+    ports:
+      # Expose only the HTTP port to be used by your reverse proxy
+      - '38080:80'
+      - '32222:22' # Optional: Map an SSH port if needed
+    volumes:
+      - '/mnt/data/forge/gitlab/config:/etc/gitlab'
+      - '/mnt/data/forge/gitlab/logs:/var/log/gitlab'
+      - '/mnt/data/forge/gitlab/data:/var/opt/gitlab'
+    networks:
+      - gitlab
+
+  gitlab-runner:
+    image: gitlab/gitlab-runner:alpine
+    container_name: gitlab-runner    
+    restart: always
+    depends_on:
+      - web
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - '/mnt/data/forge/gitlab/gitlab-runner:/etc/gitlab-runner'
+    networks:
+      - gitlab
+
+networks:
+  gitlab:
+    name: gitlab-network
