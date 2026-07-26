@@ -118,3 +118,143 @@ services:
     container_name: sonarr
     environment:
       - PUID=1000
+      - PGID=1000
+      - TZ=America/New_York
+    volumes:
+      - /mnt/data/jellyfin/sonarr:/config
+      - /mnt/data/jellyfin:/data
+    ports:
+      - 8989:8989
+    networks:
+      - media_net
+    restart: unless-stopped
+  bazarr:
+    image: lscr.io/linuxserver/bazarr:latest
+    container_name: bazarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/New_York
+    volumes:
+      - /mnt/data/jellyfin/bazarr:/config
+      - /mnt/data/jellyfin:/data
+      - /mnt/data/jellyfin/scripts:/scripts   # Optional: folder for custom post-processing scripts
+    ports:
+      - 6767:6767
+    networks:
+      - media_net
+    restart: unless-stopped 
+  seerr:
+    image: ghcr.io/seerr-team/seerr:latest
+    container_name: seerr
+    environment:
+      - LOG_LEVEL=debug
+      - TZ=America/New_York
+    volumes:
+      - /mnt/data/jellyfin/seerr:/app/config
+    ports:
+      - 5055:5055
+    networks:
+      - media_net
+    restart: unless-stopped
+
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    container_name: prowlarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/New_York
+    volumes:
+      - /mnt/data/jellyfin/prowlarr:/config
+    ports:
+      - 9696:9696
+    networks:
+      - media_net
+    restart: unless-stopped
+    
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    environment:
+      - LOG_LEVEL=info
+      - TZ=America/New_York
+    ports:
+      - 8191:8191
+    networks:
+      - media_net
+    restart: unless-stopped
+
+  telegram-bridge:
+    build: .
+    container_name: telegram-bridge
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    volumes:
+      - /mnt/data/jellyfin:/data
+      - /mnt/data/jellyfin/telegram:/config
+    environment:
+      - TG_API_ID=${TG_API_ID}
+      - TG_API_HASH=${TG_API_HASH}
+      - BOT_USERNAME=${BOT_USERNAME}
+      - RADARR_URL=http://radarr:7878
+      - RADARR_API_KEY=${RADARR_API_KEY}
+      - DOWNLOAD_DIR=/data/downloads/telegram
+      - CONFIG_DIR=/config
+      - DEBUG_MODE=${DEBUG_MODE:-false}
+      - RADARR_WAIT_TIME=${RADARR_WAIT_TIME}
+    networks:
+      - media_net
+  # ==========================================
+  # AI Sidecar Stack (Vector Database & RAG)
+  # ==========================================
+  ai-db:
+    image: pgvector/pgvector:pg16
+    container_name: jellyfin-ai-db
+    environment:
+      - POSTGRES_USER=${AI_SIDECAR_DB_USER:-jellyfin_user}
+      - POSTGRES_PASSWORD=${AI_SIDECAR_DB_PASSWORD:-jellyfin_pass}
+      - POSTGRES_DB=${AI_SIDECAR_DB_NAME:-jellyfin_ai}
+    ports:
+      - "${AI_SIDECAR_DB_PORT:-5432}:5432"
+    volumes:
+      - /mnt/data/jellyfin/ai-db:/var/lib/postgresql/data
+    networks:
+      - media_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AI_SIDECAR_DB_USER:-jellyfin_user} -d ${AI_SIDECAR_DB_NAME:-jellyfin_ai}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+  ai-sidecar:
+    image: ghcr.io/isaacdomini/jellyfin-ai-sidecar:latest
+    container_name: jellyfin-ai-sidecar
+    ports:
+      - "8000:8000"
+    environment:
+      - AI_SIDECAR_DEBUG=false
+      - AI_SIDECAR_DB_USER=${AI_SIDECAR_DB_USER:-jellyfin_user}
+      - AI_SIDECAR_DB_PASSWORD=${AI_SIDECAR_DB_PASSWORD:-jellyfin_pass}
+      - AI_SIDECAR_DB_HOST=ai-db
+      - AI_SIDECAR_DB_PORT=5432
+      - AI_SIDECAR_DB_NAME=${AI_SIDECAR_DB_NAME:-jellyfin_ai}
+      - AI_SIDECAR_LLM_PROVIDER=${AI_SIDECAR_LLM_PROVIDER:-gemini}
+      - AI_SIDECAR_LLM_API_KEY=${AI_SIDECAR_LLM_API_KEY:-}
+      - AI_SIDECAR_LLM_MODEL=${AI_SIDECAR_LLM_MODEL:-gemini-3.7-flash}
+      - AI_SIDECAR_RAG_TOP_K=5
+      - AI_SIDECAR_JELLYFIN_SERVER_URL=https://jellyfin.isaacdomini.com
+    volumes:
+      # Mounted identically to your Jellyfin container
+      - /mnt/data/jellyfin:/data/ext_media
+    depends_on:
+      ai-db:
+        condition: service_healthy
+    networks:
+      - media_net
+    restart: unless-stopped
+
+networks:
+  media_net:
+    external: true
