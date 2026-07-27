@@ -1,0 +1,174 @@
+services:
+  jellyfin:
+    image: jellyfin/jellyfin
+    container_name: jellyfin
+    environment:
+      - TZ=America/New_York
+      - JELLYFIN_PublishedServerUrl=https://jellyfin.isaacdomini.com
+    volumes:
+      - /mnt/data/jellyfin/cache:/cache
+      - /mnt/data/jellyfin/config:/config
+      - /mnt/data/jellyfin:/data/ext_media
+    ports:
+      - 8096:8096
+      - 7359:7359/udp #optional
+      - 1900:1900/udp #optional
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    networks:
+      - media_net
+    restart: unless-stopped
+    devices:
+      - /dev/dri:/dev/dri
+
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=privado
+      - VPN_TYPE=openvpn
+      - OPENVPN_USER=${PRIVADO_USER}
+      - OPENVPN_PASSWORD=${PRIVADO_PASS}
+      - SERVER_COUNTRIES=Switzerland
+      - TZ=America/New_York
+    ports:
+      - 8080:8080       # SABnzbd Web UI
+      - 8085:8085       # qBittorrent Web UI
+      - 6881:6881        
+      - 6881:6881/udp
+    networks:
+      - media_net    
+    restart: unless-stopped
+
+  sabnzbd:
+    image: lscr.io/linuxserver/sabnzbd:latest
+    container_name: sabnzbd
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/New_York
+    volumes:
+      - /mnt/data/jellyfin/sabnzbd:/config
+      - /mnt/data/jellyfin:/data
+    restart: unless-stopped
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: qbittorrent
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/New_York
+      - WEBUI_PORT=8085 # Required: Tells qBit its internal port is now 8085
+    volumes:
+      - /mnt/data/jellyfin/qbittorrent:/config
+      - /mnt/data/jellyfin:/data  
+    network_mode: "service:gluetun" 
+    restart: unless-stopped
+
+  radarr:
+    image: lscr.io/linuxserver/radarr:latest
+    container_name: radarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/New_York
+    volumes:
+      - /mnt/data/jellyfin/radarr:/config
+      - /mnt/data/jellyfin:/data
+    ports:
+      - 7878:7878
+    networks:
+      - media_net
+    restart: unless-stopped
+
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:latest
+    container_name: sonarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/New_York
+    volumes:
+      - /mnt/data/jellyfin/sonarr:/config
+      - /mnt/data/jellyfin:/data
+    ports:
+      - 8989:8989
+    networks:
+      - media_net
+    restart: unless-stopped
+  
+  seerr:
+    image: ghcr.io/seerr-team/seerr:latest
+    container_name: seerr
+    environment:
+      - LOG_LEVEL=debug
+      - TZ=America/New_York
+    volumes:
+      - /mnt/data/jellyfin/seerr:/app/config
+    ports:
+      - 5055:5055
+    networks:
+      - media_net
+    restart: unless-stopped
+
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    container_name: prowlarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/New_York
+    volumes:
+      - /mnt/data/jellyfin/prowlarr:/config
+    ports:
+      - 9696:9696
+    networks:
+      - media_net
+    restart: unless-stopped
+    
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    environment:
+      - LOG_LEVEL=info
+      - TZ=America/New_York
+    ports:
+      - 8191:8191
+    networks:
+      - media_net
+    restart: unless-stopped
+
+  telegram-bridge:
+    build: . # Builds the container using the Dockerfile in the same directory
+    container_name: telegram-bridge
+    restart: unless-stopped
+    ports:
+      - "5000:5000" # Port for Jellyseerr to send the webhook to
+    volumes:
+      - /mnt/data/jellyfin:/data
+      - /mnt/data/jellyfin/telegram:/config
+    environment:
+      - TG_API_ID=${TG_API_ID}
+      - TG_API_HASH=${TG_API_HASH}
+      - BOT_USERNAME=${BOT_USERNAME}
+      - RADARR_URL=http://radarr:7878
+      - RADARR_API_KEY=${RADARR_API_KEY}
+      - DOWNLOAD_DIR=/data/downloads/telegram
+      - CONFIG_DIR=/config
+      - DEBUG_MODE=${DEBUG_MODE:-false}
+      - RADARR_WAIT_TIME=${RADARR_WAIT_TIME}
+    networks:
+      - media_net
+
+networks:
+  media_net:
+    external: true
