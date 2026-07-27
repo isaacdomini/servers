@@ -78,3 +78,81 @@ def resolve_movie_year(title, results):
         if not choice:
             return valid_results[0]['release_date'][:4], valid_results[0]['title']
         if choice.isdigit():
+            choice_idx = int(choice)
+            if choice_idx == 0:
+                return manual_year_prompt()
+            if 1 <= choice_idx <= len(valid_results[:5]):
+                selected = valid_results[choice_idx - 1]
+                return selected['release_date'][:4], selected['title']
+
+def manual_year_prompt():
+    """Fallback for manual year entry."""
+    year = input("  ✏️ Enter release year manually (or press Enter to skip): ").strip()
+    return year, None
+
+def load_history():
+    if os.path.exists(HISTORY_FILE):
+        with open(HISTORY_FILE, 'r') as f:
+            return json.load(f)
+    return {}
+
+def save_history(history):
+    with open(HISTORY_FILE, 'w') as f:
+        json.dump(history, f, indent=4)
+
+def main():
+    if TMDB_API_KEY == "YOUR_TMDB_API_KEY_HERE":
+        print("❌ Please add your TMDb API key to the script.")
+        sys.exit(1)
+
+    print(f"📂 Scanning directory: {TARGET_DIR}")
+    
+    # Load existing history so we can append to it
+    history = load_history()
+
+    for root, dirs, files in os.walk(TARGET_DIR):
+        for file in files:
+            if not file.lower().endswith(VIDEO_EXTS):
+                continue
+
+            filepath = os.path.abspath(os.path.join(root, file))
+            filename_no_ext, ext = os.path.splitext(file)
+            
+            # Skip files that already look formatted
+            if "[" in filename_no_ext and "]" in filename_no_ext:
+                continue
+
+            print(f"\n🎬 Processing: {file}")
+            
+            clean_title = filename_no_ext.replace('.', ' ').replace('_', ' ').strip()
+            
+            results = search_tmdb(clean_title)
+            year, official_title = resolve_movie_year(clean_title, results)
+            
+            if not year:
+                print("  ⏭️ Skipping: No year provided.")
+                continue
+
+            final_title = official_title if official_title else clean_title
+
+            resolution = get_resolution(filepath)
+            quality_tag = f"[{DEFAULT_SOURCE}-{resolution}]"
+
+            new_filename = f"{final_title} {year} - {quality_tag}{ext}"
+            new_filename = "".join(c for c in new_filename if c not in r'\/:*?"<>|')
+            new_filepath = os.path.abspath(os.path.join(root, new_filename))
+
+            if filepath != new_filepath:
+                try:
+                    os.rename(filepath, new_filepath)
+                    print(f"  ✅ Renamed to: {new_filename}")
+                    
+                    # Store mapping: { CURRENT_NEW_PATH : ORIGINAL_OLD_PATH }
+                    history[new_filepath] = filepath
+                    save_history(history)
+                    
+                except Exception as e:
+                    print(f"  ❌ Failed to rename: {e}")
+
+if __name__ == "__main__":
+    main()
