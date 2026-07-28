@@ -1,0 +1,65 @@
+services:
+  sabnzbd:
+    image: lscr.io/linuxserver/sabnzbd:latest
+    container_name: sabnzbd
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/New_York
+    volumes:
+      - /mnt/data/jellyfin/sabnzbd:/config
+      - /mnt/data/jellyfin/downloads/:/downloads
+    ports:
+      - 8080:8080
+    restart: unless-stopped
+    networks:
+      - media_net
+  radarr:
+    image: lscr.io/linuxserver/radarr:latest
+    container_name: radarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/New_York
+    volumes:
+      - /mnt/data/jellyfin/radarr:/config
+      - /mnt/data/jellyfin:/media # Where your clean library lives
+      - /mnt/data/jellyfin/downloads:/downloads # Where SABnzbd puts files
+    ports:
+      - 7878:7878
+    restart: unless-stopped
+    networks:
+      - media_net
+  
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:latest
+    container_name: sonarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/New_York
+    volumes:
+      - /mnt/data/jellyfin/sonarr:/config
+      - /mnt/data/jellyfin/series:/tv # Where your clean library lives
+      - /mnt/data/jellyfin/downloads:/downloads # Where SABnzbd puts files
+    ports:
+      - 8989:8989
+    restart: unless-stopped
+    networks:
+      - media_net
+  seerr:
+    image: ghcr.io/seerr-team/seerr:latest
+    container_name: seerr
+    environment:
+      - LOG_LEVEL=debug
+      - TZ=America/New_York
+    volumes:
+      - /mnt/data/jellyfin/seerr:/app/config
+    ports:
+      - 5055:5055
+    networks:
+      - media_net
+    restart: unless-stopped
+networks:
+  media_net:
+    external: true
