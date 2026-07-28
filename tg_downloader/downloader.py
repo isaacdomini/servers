@@ -178,3 +178,166 @@ async def route_media_file(client, initial_path, raw_name, meta, msg_id, is_batc
 
     target_subdir = custom_dir if custom_dir else (orig_lang if orig_lang in ['en', 'ml'] else 'in')
     base_folder = os.path.join(FINAL_DIR, target_subdir)
+    
+    if season and episode:
+        destination_folder = os.path.join(base_folder, safe_title, f"Season {season}")
+    else:
+        destination_folder = base_folder
+        
+    os.makedirs(destination_folder, exist_ok=True)
+    destination_path = os.path.join(destination_folder, final_filename)
+    
+    print(f" [🚚] Shifting finalized asset into target location path: {destination_path}")
+    shutil.move(initial_path, destination_path)
+    trigger_jellyfin_rescan()
+
+    if not is_batch:
+        await client.send_message('me', f"✅ **Download & Processing Complete**\n• Source: `{raw_name}`\n• Saved to: `{destination_path}`")
+
+async def process_downloaded_file(client, initial_path, raw_name, msg_id):
+    """Unified Orchestrator: Detects Zips vs Media and routes them accordingly"""
+    try:
+        meta = await download_manager.pop(msg_id)
+        ext = os.path.splitext(raw_name)[1].lower()
+
+        if ext == '.zip':
+            tmp_dir = os.path.join(DOWNLOAD_DIR, f"unzip_{msg_id}")
+            os.makedirs(tmp_dir, exist_ok=True)
+            try:
+                with zipfile.ZipFile(initial_path, 'r') as zip_ref:
+                    zip_ref.extractall(tmp_dir)
+
+                processed = 0
+                for root, _, files in os.walk(tmp_dir):
+                    for file in files:
+                        f_ext = os.path.splitext(file)[1].lower()
+                        if f_ext in MEDIA_EXTS:
+                            extracted_path = os.path.join(root, file)
+                            await route_media_file(client, extracted_path, file, meta, msg_id, is_batch=True)
+                            processed += 1
+
+                if processed == 0:
+                    await client.send_message('me', f"⚠️ **Zip Extracted** but no valid media files found in `{raw_name}`.")
+                else:
+                    await client.send_message('me', f"✅ **Batch Processing Complete**\nExtracted & routed {processed} media files from `{raw_name}`.")
+            except zipfile.BadZipFile:
+                await client.send_message('me', f"❌ **Failed to extract** `{raw_name}`. Corrupted zip file.")
+            finally:
+                # Cleanup Zip & Unpacked Junk
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                if os.path.exists(initial_path):
+                    os.remove(initial_path)
+                    
+        elif ext in MEDIA_EXTS:
+            await route_media_file(client, initial_path, raw_name, meta, msg_id, is_batch=False)
+            
+        else:
+            if os.path.exists(initial_path):
+                os.remove(initial_path)
+            await client.send_message('me', f"⚠️ **Ignored unsupported file** `{raw_name}`.")
+
+    except Exception as e:
+        print(f" [X] Processing failure: {e}")
+        await client.send_message('me', f"❌ **Processing Failed** for `{raw_name}`:\n`{e}`")
+
+
+async def handle_new_download(client, message):
+    """Handles traditional physical file forwards from Telegram."""
+    raw_name = message.file.name if message.file.name else f"file_{message.id}.mkv"
+    ext = os.path.splitext(raw_name)[1].lower()
+    try:
+        # Abort early if the incoming file is not a supported media or archive format
+        if ext not in MEDIA_EXTS and ext != '.zip': return
+
+        initial_path = os.path.join(DOWNLOAD_DIR, raw_name)
+        total_size = message.file.size
+        msg_id = message.id
+
+        if not total_size: return
+
+        print(f" [+] Starting parallel download: {raw_name}")
+        progress_tracker = ProgressTracker(total_size)
+        await download_manager.register(msg_id, raw_name, progress_tracker)
+
+        offset_lock = asyncio.Lock()
+        chunk_size = math.ceil(total_size / CONCURRENT_CHUNKS)
+
+        with open(initial_path, 'wb+') as f:
+            tasks = [download_chunk_range(client, message, i * chunk_size, min(chunk_size, total_size - (i * chunk_size)), f, offset_lock, progress_tracker, msg_id) for i in range(CONCURRENT_CHUNKS)]
+            await asyncio.gather(*tasks)
+
+        await process_downloaded_file(client, initial_path, raw_name, msg_id)
+
+    except Exception as e:
+        print(f" [X] Standard download failure: {e}")
+        await download_manager.pop(message.id)
+        await client.send_message('me', f"❌ **Standard Download Failed** for `{raw_name}`:\n`{e}`")
+
+async def handle_external_download(client, text, msg_id):
+    """Handles raw URLs and curl commands sent via text."""
+    try:
+        parts = text.split('|', 1)
+        command = parts[0].strip()
+        
+        tmp_dir = os.path.join(DOWNLOAD_DIR, f"tmp_{msg_id}")
+        os.makedirs(tmp_dir, exist_ok=True)
+        
+        await download_manager.register(msg_id, "External Source Target", None, tmp_dir)
+        
+        if len(parts) > 1:
+            await download_manager.update_metadata(parts[1].strip())
+            
+        print(f" [+] Starting external download execution: {command[:60]}...")
+        
+        if command.startswith('http://') or command.startswith('https://'):
+            shell_cmd = f'cd "{tmp_dir}" && curl -sS -O -J -L "{command}"'
+        else:
+            shell_cmd = f'cd "{tmp_dir}" && {command}'
+
+        process = await asyncio.create_subprocess_shell(
+            shell_cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await process.communicate()
+        
+        # SSL Verification Fallback Check
+        if process.returncode != 0 and (b"SSL" in stderr or b"certificate" in stderr):
+            print(" [⚠️] SSL verification failed. Retrying with insecure mode bypass...")
+            fallback_cmd = f'cd "{tmp_dir}" && curl -sS -k -O -J -L "{command}"'
+            process = await asyncio.create_subprocess_shell(
+                fallback_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            stdout, stderr = await process.communicate()
+
+        if process.returncode != 0:
+            error_details = stderr.decode()
+            print(f" [X] External download failed. Shell stderr: {error_details}")
+            await download_manager.pop(msg_id)
+            await client.send_message('me', f"❌ **External Download Failed**\nCommand: `{command[:100]}`...\nError:\n`{error_details}`")
+            return
+
+        downloaded_files = [f for f in os.listdir(tmp_dir) if os.path.isfile(os.path.join(tmp_dir, f))]
+        if not downloaded_files:
+            print(f" [X] External download finished successfully, but no files were found in temp dir.")
+            await download_manager.pop(msg_id)
+            await client.send_message('me', f"❌ **External Download Failed**\nCommand: `{command[:100]}`...\nNo files were produced.")
+            return
+            
+        target_file = max([os.path.join(tmp_dir, f) for f in downloaded_files], key=os.path.getsize)
+        raw_name = os.path.basename(target_file)
+        
+        initial_path = os.path.join(DOWNLOAD_DIR, raw_name)
+        os.rename(target_file, initial_path)
+        shutil.rmtree(tmp_dir)
+        
+        print(f" [✓] External payload successfully acquired: {raw_name}")
+        
+        await process_downloaded_file(client, initial_path, raw_name, msg_id)
+        
+    except Exception as e:
+        print(f" [X] External download system failure: {e}")
+        await download_manager.pop(msg_id)
+        await client.send_message('me', f"❌ **External Download Error**:\n`{e}`")
