@@ -248,3 +248,287 @@ def select_best_quality_button(buttons, original_language="", movie_title="", is
                 # Standard request: 1080p -> 720p -> 2160p -> 480p -> unknown
                 if "1080" in text:
                     score = 10
+                elif "720" in text:
+                    score = 20
+                elif "2160" in text or "4k" in text:
+                    score = 30
+                elif "480" in text:
+                    score = 40
+                else:
+                    score = 50
+                
+            # Apply year match bonus (-10 to score) to heavily prioritize the correct movie
+            if movie_year and movie_year in text:
+                score -= 10
+                logger.debug(f"Applied year match bonus '{movie_year}' to button: {text}")
+                
+            # Apply language bonus (-5 to score) so a 1080p Malayalam beats a generic 1080p
+            for tag in lang_tags:
+                if tag in text:
+                    score -= 5
+                    logger.debug(f"Applied language bonus '{tag}' to button: {text}")
+                    break
+                    
+            # Apply HEVC/x265 bonus (-2 to score) to prefer highly compressed files within the same resolution/language
+            if "x265" in text or "hevc" in text:
+                score -= 2
+                logger.debug(f"Applied x265/HEVC bonus to button: {text}")
+                
+            if score < best_score:
+                best_score = score
+                best_button = button
+                
+    return best_button
+
+def download_progress_callback(current, total, state):
+    """Logs download progress every 5% to avoid log spam."""
+    if total:
+        percent = int((current / total) * 100)
+        # state is a dictionary tracking the last logged percentage
+        if percent >= state['last_logged'] + 5:
+            logger.info(f"Download Progress: {percent}% ({current/1024/1024/1024:.2f}GB / {total/1024/1024/1024:.2f}GB)")
+            state['last_logged'] = percent
+
+async def automate_telegram_download(movie_title, movie_id, original_language="", is_4k=False):
+    """Handles the actual Telegram Bot interaction and downloading sequentially."""
+    try:
+        # The Lock guarantees only ONE movie can talk to the bot at a time
+        async with telegram_download_lock:
+            if not client.is_connected():
+                await client.connect()
+
+            logger.info(f"🚀 Searching Telegram Bot for: {movie_title}")
+            
+            # Send search request to the bot
+            await client.send_message(BOT_USERNAME, movie_title)
+            
+            # Wait a few seconds for the bot to reply
+            await asyncio.sleep(5)
+            
+            # Grab the bot's latest reply
+            messages = await client.get_messages(BOT_USERNAME, limit=1)
+            if not messages:
+                logger.error("Bot did not reply.")
+                return
+                
+            latest_msg = messages[0]
+            
+            # Pagination Loop: Search up to 5 pages deep for a valid movie
+            best_button = None
+            for page in range(5):
+                best_button = select_best_quality_button(latest_msg.buttons, original_language, movie_title, is_4k)
+                
+                if best_button:
+                    break # We found a valid movie! Stop digging.
+                    
+                # If no valid movie, look for the 'Next' button
+                next_btn = get_next_page_button(latest_msg.buttons)
+                if next_btn:
+                    logger.info(f"No valid movies found on page {page + 1}. Clicking next page...")
+                    await next_btn.click()
+                    await asyncio.sleep(4) # Wait for bot to update the message with page 2
+                    
+                    # Fetch the updated message
+                    messages = await client.get_messages(BOT_USERNAME, limit=1)
+                    if messages:
+                        latest_msg = messages[0]
+                else:
+                    break # No next button exists, stop searching
+            
+            if not best_button:
+                logger.error(f"No valid download buttons found for '{movie_title}' after checking all available pages.")
+                return
+                
+            logger.info(f"✅ Selected Quality: [{best_button.text}] - Clicking button...")
+            await best_button.click()
+            
+            # Wait for the bot to send the actual file after clicking
+            await asyncio.sleep(5)
+            file_messages = await client.get_messages(BOT_USERNAME, limit=1)
+            file_msg = file_messages[0]
+            
+            if file_msg.media:
+                # Sanitize the title so Linux doesn't complain about invalid folder characters
+                safe_title = re.sub(r'[\\/*?:"<>|]', "", movie_title).strip()
+                movie_download_dir = os.path.join(DOWNLOAD_DIR, safe_title)
+
+                logger.info(f"📥 File received from bot. Starting download to {movie_download_dir}...")
+                
+                # Ensure movie-specific download directory exists with open permissions
+                os.makedirs(movie_download_dir, exist_ok=True)
+                try:
+                    os.chmod(movie_download_dir, 0o777)
+                    logger.debug(f"Applied 777 permissions to directory {movie_download_dir}")
+                except Exception as e:
+                    logger.warning(f"Could not change directory permissions for {movie_download_dir}: {e}")
+                
+                # State dictionary to pass by reference into the callback for 10% increments
+                progress_state = {'last_logged': 0}
+                
+                # Start the massive file download
+                file_path = await client.download_media(
+                    file_msg.media, 
+                    file=movie_download_dir, 
+                    progress_callback=lambda c, t: download_progress_callback(c, t, progress_state)
+                )
+                
+                logger.info(f"🎉 Download complete! Saved to: {file_path}")
+                
+                # FIX: Strip strict root permissions so Radarr can actually move/delete the file
+                try:
+                    os.chmod(file_path, 0o777)
+                except Exception as e:
+                    logger.warning(f"Could not change file permissions for {file_path}: {e}")
+                    
+                trigger_radarr_import(movie_download_dir)
+            else:
+                logger.error("The bot did not reply with a media file after clicking.")
+
+    except asyncio.CancelledError:
+        logger.info(f"🛑 Telegram download for '{movie_title}' was successfully cancelled by the Radarr progress check.")
+        raise  # Re-raise to ensure the task cleans up properly
+    except Exception as e:
+        logger.error(f"Telegram automation failed: {e}")
+
+# --- Core Logic & Webhook ---
+
+async def monitor_and_fallback(movie_title, tmdb_id, is_4k=False):
+    """Starts Telegram download immediately, but cancels it if Radarr succeeds."""
+    
+    # Wait for Radarr to actually add the movie (race condition with Jellyseerr webhook)
+    movie = None
+    for attempt in range(15): # Try for up to 30 seconds
+        movie = get_radarr_movie(tmdb_id)
+        if movie:
+            break
+        logger.debug(f"Waiting for Radarr to register TMDB:{tmdb_id} (Attempt {attempt+1}/15)...")
+        await asyncio.sleep(2)
+
+    if not movie:
+        logger.error(f"Movie TMDB:{tmdb_id} not found in Radarr database after 30 seconds. Aborting.")
+        return
+        
+    radarr_movie_id = movie["id"]
+    
+    # Extract Original Language to help button scoring
+    original_language = movie.get("originalLanguage", {}).get("name", "").lower()
+    
+    # Detect 4K from Radarr's quality profile (Jellyseerr webhook doesn't include this)
+    if not is_4k:
+        profile_id = movie.get("qualityProfileId")
+        if profile_id:
+            profile_name = get_radarr_quality_profile_name(profile_id)
+            four_k_keywords = ["4k", "uhd", "ultra-hd", "ultra hd", "2160"]
+            if any(kw in profile_name.lower() for kw in four_k_keywords):
+                is_4k = True
+                logger.info(f"🎯 Detected 4K request from Radarr quality profile: '{profile_name}'")
+    
+    logger.info(f"🚀 Queueing Telegram download for '{movie_title}' (Lang: {original_language.title()}, 4K: {is_4k}) while simultaneously monitoring Radarr...")
+    
+    # Fire off the Telegram download immediately as a concurrent task
+    telegram_task = asyncio.create_task(automate_telegram_download(movie_title, radarr_movie_id, original_language, is_4k))
+    
+    logger.info(f"⏳ Waiting {RADARR_WAIT_TIME // 60} minutes before assessing Radarr's progress...")
+    
+    # Let both downloads (Radarr and Telegram) race for the wait time
+    await asyncio.sleep(RADARR_WAIT_TIME)
+    
+    # If Telegram already finished before the timer, we can exit the monitor early
+    if telegram_task.done():
+        logger.info(f"⚡ Telegram download for '{movie_title}' finished before Radarr assessment.")
+        return
+
+    # Refresh Radarr status
+    movie = get_radarr_movie(tmdb_id)
+    
+    # If Radarr finished downloading it successfully during the wait time
+    if movie and movie.get("hasFile"):
+        logger.info(f"✅ Radarr successfully downloaded '{movie_title}'. Cancelling the queued/in-progress Telegram download.")
+        telegram_task.cancel()
+        return
+        
+    # Check what is happening in the queue
+    queue_status = check_and_clear_radarr_queue(radarr_movie_id)
+    
+    if queue_status == "downloading_fine":
+        logger.info(f"📈 Radarr is actively downloading '{movie_title}' without errors. Cancelling the queued/in-progress Telegram download.")
+        telegram_task.cancel()
+        return
+        
+    # If queue is empty or stalled
+    logger.warning(f"⚠️ Radarr failed to securely download '{movie_title}' (Reason: {queue_status}). Allowing Telegram download to continue to completion.")
+    
+    # Wait for the telegram task to naturally finish
+    try:
+        await telegram_task
+    except asyncio.CancelledError:
+        pass
+
+
+@app.post("/webhook/seerr")
+async def seerr_webhook(request: Request, background_tasks: BackgroundTasks):
+    payload = await request.json()
+    
+    if DEBUG_MODE:
+        logger.debug(f"Raw Webhook Payload: {payload}")
+        
+    event = payload.get("event", "UNKNOWN")
+    notification_type = payload.get("notification_type", "UNKNOWN")
+    
+    if event in ["REVIEWS_APPROVED", "MEDIA_APPROVED", "REQUEST_APPROVED"] or notification_type in ["REQUEST_APPROVED", "MEDIA_APPROVED", "MEDIA_AUTO_APPROVED"]:
+        
+        media = payload.get("media", {})
+        tmdb_id = media.get("tmdbId")
+        movie_title = payload.get("subject")
+        
+        # Detect if this is a 4K request from Jellyseerr
+        # Method 1: status4k (only works with a separate 4K Radarr instance)
+        status_4k = media.get("status4k", "UNKNOWN")
+        is_4k = status_4k not in ["UNKNOWN", None, ""]
+        
+        # Method 2: Check the quality profile name in the 'extra' array or 'request' object
+        # Jellyseerr sends quality profile info here when using a single Radarr with Ultra-HD profile
+        if not is_4k:
+            four_k_keywords = ["4k", "uhd", "ultra-hd", "ultra hd", "2160"]
+            
+            # Check 'extra' array (e.g., [{"name": "Quality Profile", "value": "Ultra-HD"}])
+            extra = payload.get("extra", [])
+            for item in extra:
+                name = (item.get("name") or "").lower()
+                value = (item.get("value") or "").lower()
+                if "quality" in name or "profile" in name:
+                    logger.debug(f"Found quality profile in extra: '{item.get('value')}'")
+                    if any(kw in value for kw in four_k_keywords):
+                        is_4k = True
+                        break
+            
+            # Check 'request' object for profileName or qualityProfileId hints
+            if not is_4k:
+                request_obj = payload.get("request", {})
+                profile_name = (request_obj.get("profileName") or request_obj.get("qualityProfileName") or "").lower()
+                if profile_name:
+                    logger.debug(f"Found quality profile in request: '{profile_name}'")
+                    if any(kw in profile_name for kw in four_k_keywords):
+                        is_4k = True
+        
+        if movie_title and tmdb_id:
+            logger.info(f"🎬 Webhook accepted for '{movie_title}' (4K: {is_4k}). Starting concurrent download race...")
+            # Hand this off to a background task so Jellyseerr gets an instant 200 OK
+            background_tasks.add_task(monitor_and_fallback, movie_title, tmdb_id, is_4k)
+            return {"status": "monitoring", "movie": movie_title}
+            
+    return {"status": "ignored"}
+
+# --- Startup ---
+
+@app.on_event("startup")
+async def startup_event():
+    logger.info("Initializing Telegram Client...")
+    await client.connect()
+    if not await client.is_user_authorized():
+        logger.warning("Telegram Session not authorized! Please run interactively first.")
+    else:
+        logger.info("✅ Telegram Userbot Connected and Ready!")
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=5000)
