@@ -1,0 +1,18 @@
+version: '3.8'
+
+services:
+  tg-downloader:
+    build: .
+    container_name: tg_downloader
+    restart: always
+    env_file:
+      - .env
+    volumes:
+      # Maps the downloads folder to your host machine
+      - /mnt/data/jellyfin/temp/:/app/downloads
+      - /mnt/data/jellyfin:/app/final_media
+      # Persists the Telegram session file so you don't have to log in every time
+      - ./saved_msg_downloader.session:/app/saved_msg_downloader.session
+    # The two lines below are CRITICAL for entering your login code on the first run
+    stdin_open: true
+    tty: true
