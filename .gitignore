@@ -1,6 +1,23 @@
 # Large database backups (exceeds GitHub file size limit)
 immich/immich_backup_20260506.sql
 
-# Docker runtime data directories with root ownership
+# Environment files
+**/.env
+**/.env.*
+!**/.env.example
+
+# Private keys, certificates, and VPN configs
+*.pem
+*.key
+*.crt
+*.pfx
+*.p12
+*.ovpn
+
+# Telegram / auth session databases
+*.session
+
+# Docker runtime data directories
 forge/gitea/postgres_data/
-forge/gitea/data/ssh/
+forge/gitea/data/
+
