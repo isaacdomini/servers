@@ -205,6 +205,7 @@ services:
       - DEBUG_MODE=${DEBUG_MODE:-false}
       - RADARR_WAIT_TIME=${RADARR_WAIT_TIME}
     networks:
+      - MANUAL_SELECTION_WAIT=${MANUAL_SELECTION_WAIT:-120}
       - media_net
   # ==========================================
   # AI Sidecar Stack (Vector Database & RAG)

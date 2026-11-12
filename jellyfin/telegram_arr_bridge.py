@@ -29,6 +29,8 @@ CONFIG_DIR = os.environ.get("CONFIG_DIR", ".")
 RADARR_WAIT_TIME = int(os.environ.get("RADARR_WAIT_TIME", 600)) 
 # Maximum file size in GB to accept from Telegram bot (0 = no limit)
 MAX_FILE_SIZE_GB = float(os.environ.get("MAX_FILE_SIZE_GB", 0))
+# How long to wait for a manual selection in Telegram before auto-selecting (default: 120 seconds / 2 minutes, 0 = disabled)
+MANUAL_SELECTION_WAIT = int(os.environ.get("MANUAL_SELECTION_WAIT", 120))
 
 app = FastAPI()
 client = TelegramClient(os.path.join(CONFIG_DIR, 'anon.session'), TG_API_ID, TG_API_HASH)
@@ -175,7 +177,7 @@ def select_best_quality_button(buttons, original_language="", movie_title="", is
     for row in buttons:
         for button in row:
             text = button.text.lower()
-            if not re.search(r'\d+(\.\d+)?\s*(mb|gb)', text): continue
+            if not re.search(r'\d+(\.\d+)?\s*(mb|gb)|1080|720|2160|4k|480|download|get|file|link', text): continue
             
             if MAX_FILE_SIZE_GB > 0 and parse_file_size_gb(text) > MAX_FILE_SIZE_GB:
                 continue
@@ -211,6 +213,50 @@ def select_best_quality_button(buttons, original_language="", movie_title="", is
                 
     return best_button
 
+async def notify(text):
+    """Posts a status update to Saved Messages. Never lets a notification failure break the download flow."""
+    try:
+        await client.send_message('me', f"🤖 Telegram Bridge\n{text}")
+    except Exception as e:
+        logger.warning(f"Failed to send status update to Saved Messages: {e}")
+
+def find_new_bot_file(msgs, after_msg_id):
+    """Returns the first bot message newer than after_msg_id that carries a real file (>20MB, to ignore poster thumbnails)."""
+    for msg in msgs:
+        if msg.id > after_msg_id and msg.media and hasattr(msg.media, 'document') and getattr(msg.media.document, 'size', 0) > 20 * 1024 * 1024:
+            return msg
+    return None
+
+async def wait_for_manual_selection(list_msg_id, movie_title):
+    """Gives the user MANUAL_SELECTION_WAIT seconds to pick an option in Telegram themselves.
+    Returns the file message the bot sent if a manual selection was made, otherwise None."""
+    if MANUAL_SELECTION_WAIT <= 0:
+        return None
+
+    logger.info(f"⏳ Waiting up to {MANUAL_SELECTION_WAIT}s for a manual selection in Telegram before auto-selecting...")
+    await notify(f"⏳ '{movie_title}': bot replied with options. Waiting {MANUAL_SELECTION_WAIT // 60}m {MANUAL_SELECTION_WAIT % 60}s for you to pick one manually before auto-selecting.")
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + MANUAL_SELECTION_WAIT
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(5, remaining))
+        try:
+            bot_msgs = await client.get_messages(BOT_USERNAME, limit=5)
+        except Exception as e:
+            logger.warning(f"Failed to check for manual selection: {e}")
+            continue
+        file_msg = find_new_bot_file(bot_msgs, list_msg_id)
+        if file_msg:
+            logger.info("🙋 Manual selection detected - the bot sent a file. Using it instead of auto-selecting.")
+            await notify(f"🙋 '{movie_title}': manual selection detected. Using your file.")
+            return file_msg
+
+    logger.info("⌛ No manual selection made. Continuing with automatic selection...")
+    await notify(f"⌛ '{movie_title}': no manual selection made. Auto-selecting now.")
+    return None
+
 def download_progress_callback(current, total, state):
     if total:
         percent = int((current / total) * 100)
@@ -226,92 +272,99 @@ async def automate_telegram_download(movie_title, movie_id, original_language=""
                 await client.connect()
 
             logger.info(f"🚀 Searching Telegram Bot for: {movie_title}")
+            await notify(f"🔎 '{movie_title}': searching the bot.")
             await client.send_message(BOT_USERNAME, movie_title)
             await asyncio.sleep(5)
             
             messages = await client.get_messages(BOT_USERNAME, limit=1)
             if not messages:
                 logger.error("Bot did not reply.")
+                await notify(f"❌ '{movie_title}': the bot did not reply.")
                 return
                 
             latest_msg = messages[0]
-            
-            # --- Pagination & Selection ---
-            best_button = None
-            for page in range(5):
-                best_button = select_best_quality_button(latest_msg.buttons, original_language, movie_title, is_4k)
-                if best_button: break
-                    
-                next_btn = get_next_page_button(latest_msg.buttons)
-                if next_btn:
-                    logger.info(f"No valid movies found on page {page + 1}. Clicking next page...")
-                    await next_btn.click()
-                    await asyncio.sleep(4) 
-                    messages = await client.get_messages(BOT_USERNAME, limit=1)
-                    if messages: latest_msg = messages[0]
-                else:
-                    break
-            
-            if not best_button:
-                logger.error(f"No valid download buttons found for '{movie_title}'.")
-                return
-                
-            logger.info(f"✅ Selected Quality: [{best_button.text}] - Clicking button...")
-            await best_button.click()
-            
-            # --- Wait for Bot Response (File or Force Sub) ---
-            file_msg = None
+
+            # --- Manual Selection Window ---
+            file_msg = await wait_for_manual_selection(latest_msg.id, movie_title)
             in_saved_messages = False
+
+            if not file_msg:
+                # Refresh the list in case it was paged/edited during the wait
+                refreshed = await client.get_messages(BOT_USERNAME, limit=1)
+                if refreshed and refreshed[0].buttons:
+                    latest_msg = refreshed[0]
             
-            for _ in range(4): # Try up to 20 seconds
-                await asyncio.sleep(5)
-                bot_msgs = await client.get_messages(BOT_USERNAME, limit=3)
-                
-                # Check if the bot sent the file
-                for msg in bot_msgs:
-                    # Look for a document media larger than 20MB (to ignore poster thumbnails)
-                    if msg.media and hasattr(msg.media, 'document') and getattr(msg.media.document, 'size', 0) > 20 * 1024 * 1024:
-                        file_msg = msg
-                        break
-                
-                if file_msg:
-                    break
+                # --- Pagination & Selection ---
+                best_button = None
+                for page in range(5):
+                    best_button = select_best_quality_button(latest_msg.buttons, original_language, movie_title, is_4k)
+                    if best_button: break
                     
-                # If no file, check if the bot wants us to join a channel
-                force_sub_handled = False
-                for msg in bot_msgs:
-                    if msg.buttons:
-                        for row in msg.buttons:
-                            for btn in row:
-                                if hasattr(btn, 'url') and btn.url:
-                                    url = btn.url
-                                    logger.info(f"Bot requires joining group/channel: {url}")
-                                    try:
-                                        if 'joinchat/' in url or '+' in url:
-                                            hash_val = url.split('/')[-1].replace('+', '')
-                                            await client(ImportChatInviteRequest(hash_val))
-                                        else:
-                                            entity = url.split('/')[-1]
-                                            await client(JoinChannelRequest(entity))
-                                        logger.info(f"Successfully joined {url}")
-                                        force_sub_handled = True
-                                    except Exception as e:
-                                        logger.error(f"Failed to join {url}: {e}")
-                        
-                        # Click Verify/Start button after joining
-                        if force_sub_handled:
+                    next_btn = get_next_page_button(latest_msg.buttons)
+                    if next_btn:
+                        logger.info(f"No valid movies found on page {page + 1}. Clicking next page...")
+                        await next_btn.click()
+                        await asyncio.sleep(4) 
+                        messages = await client.get_messages(BOT_USERNAME, limit=1)
+                        if messages: latest_msg = messages[0]
+                    else:
+                        break
+                if not best_button:
+                    logger.warning(f"No valid download buttons found for '{movie_title}'. Checking for direct file attachments or engaging manual fallback...")
+                else:
+                    logger.info(f"✅ Selected Quality: [{best_button.text}] - Clicking button...")
+                    await notify(f"✅ '{movie_title}': auto-selected [{best_button.text}].")
+                    await best_button.click()
+
+            
+                # --- Wait for Bot Response (File or Force Sub) ---
+            
+                for _ in range(4): # Try up to 20 seconds
+                    await asyncio.sleep(5)
+                    bot_msgs = await client.get_messages(BOT_USERNAME, limit=5)
+                
+                    # Check if the bot sent the file (only messages newer than the list, so files from earlier requests are ignored)
+                    file_msg = find_new_bot_file(bot_msgs, latest_msg.id)
+                
+                    if file_msg:
+                        break
+                    
+                    # If no file, check if the bot wants us to join a channel
+                    force_sub_handled = False
+                    for msg in bot_msgs:
+                        if msg.buttons:
                             for row in msg.buttons:
                                 for btn in row:
-                                    if not hasattr(btn, 'url'):
-                                        logger.info(f"Clicking verification button: {btn.text}")
-                                        await btn.click()
-                                        break
-                            break # Break inner loop to sleep and check messages again
-                            
+                                    if hasattr(btn, 'url') and btn.url:
+                                        url = btn.url
+                                        logger.info(f"Bot requires joining group/channel: {url}")
+                                        try:
+                                            if 'joinchat/' in url or '+' in url:
+                                                hash_val = url.split('/')[-1].replace('+', '')
+                                                await client(ImportChatInviteRequest(hash_val))
+                                            else:
+                                                entity = url.split('/')[-1]
+                                                await client(JoinChannelRequest(entity))
+                                            logger.info(f"Successfully joined {url}")
+                                            force_sub_handled = True
+                                        except Exception as e:
+                                            logger.error(f"Failed to join {url}: {e}")
+                        
+                            # Click Verify/Start button after joining
+                            if force_sub_handled:
+                                for row in msg.buttons:
+                                    for btn in row:
+                                        if not hasattr(btn, 'url'):
+                                            logger.info(f"Clicking verification button: {btn.text}")
+                                            await btn.click()
+                                            break
+                                break # Break inner loop to sleep and check messages again
+
             # --- The Manual Fallback Net ---
             if not file_msg:
                 logger.warning(f"Bot did not reply with a file. Engaging Manual Fallback...")
                 logger.info(f"⚠️ PLEASE MANUALLY FORWARD THE MOVIE TO 'Saved Messages' NOW! Waiting up to 10 minutes...")
+                await notify(f"⚠️ '{movie_title}': the bot did not send a file. Forward the movie to Saved Messages within 10 minutes and I'll take it from there.")
                 
                 start_time = asyncio.get_event_loop().time()
                 timeout = 600 # 10 minutes
@@ -336,6 +389,7 @@ async def automate_telegram_download(movie_title, movie_id, original_language=""
             
             if not file_msg:
                 logger.error(f"Manual fallback timed out. No file found for '{movie_title}'.")
+                await notify(f"❌ '{movie_title}': manual fallback timed out. No file found.")
                 return
 
             # --- Forwarding & Downloading ---
@@ -359,6 +413,8 @@ async def automate_telegram_download(movie_title, movie_id, original_language=""
                 safe_msg = file_msg # File is already in Saved Messages from manual fallback
 
             logger.info(f"📥 Starting download to {movie_download_dir}...")
+            size_gb = getattr(getattr(safe_msg, 'document', None), 'size', 0) / 1024 / 1024 / 1024
+            await notify(f"📥 '{movie_title}': download started ({size_gb:.2f} GB).")
             progress_state = {'last_logged': 0}
             
             file_path = await client.download_media(
@@ -373,12 +429,15 @@ async def automate_telegram_download(movie_title, movie_id, original_language=""
             except Exception: pass
                 
             trigger_radarr_import(movie_download_dir)
+            await notify(f"🎉 '{movie_title}': download complete. Radarr import triggered.")
 
     except asyncio.CancelledError:
         logger.info(f"🛑 Telegram download for '{movie_title}' was successfully cancelled by the Radarr progress check.")
+        await asyncio.shield(notify(f"🛑 '{movie_title}': Telegram download cancelled - Radarr is handling it."))
         raise
     except Exception as e:
         logger.error(f"Telegram automation failed: {e}")
+        await notify(f"❌ '{movie_title}': Telegram automation failed: {e}")
 
 # --- Core Logic & Webhook ---
 
