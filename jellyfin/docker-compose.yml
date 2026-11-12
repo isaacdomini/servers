@@ -1,6 +1,6 @@
 services:
   jellyfin:
-    image: jellyfin/jellyfin
+    image: jellyfin/jellyfin:12
     container_name: jellyfin
     environment:
       - TZ=America/New_York
@@ -56,6 +56,7 @@ services:
       - OPENVPN_USER=${PRIVADO_USER}
       - OPENVPN_PASSWORD=${PRIVADO_PASS}
       - SERVER_COUNTRIES=India
+      - SERVER_HOSTNAMES=bom-006.vpn.privado.io
     ports:
       - "5001:5001" 
     restart: unless-stopped
@@ -204,8 +205,8 @@ services:
       - CONFIG_DIR=/config
       - DEBUG_MODE=${DEBUG_MODE:-false}
       - RADARR_WAIT_TIME=${RADARR_WAIT_TIME}
-    networks:
       - MANUAL_SELECTION_WAIT=${MANUAL_SELECTION_WAIT:-120}
+    networks:
       - media_net
   # ==========================================
   # AI Sidecar Stack (Vector Database & RAG)
@@ -255,7 +256,29 @@ services:
     networks:
       - media_net
     restart: unless-stopped
-
+  tdarr:
+    image: ghcr.io/haveagitgat/tdarr:latest
+    container_name: tdarr
+    environment:
+      - TZ=America/New_York
+      - PUID=1000
+      - PGID=1000
+      - serverIP=0.0.0.0
+      - serverPort=8266
+      - webUIPort=8265
+      - internalNode=false
+    volumes:
+      - /mnt/data/jellyfin/tdarr/server:/app/server
+      - /mnt/data/jellyfin/tdarr/configs:/app/configs
+      - /mnt/data/jellyfin/tdarr/logs:/app/logs
+      - /mnt/data/jellyfin:/data
+      - /mnt/data/jellyfin/tdarr/transcode_cache:/temp
+    ports:
+      - 8265:8265 # Web UI
+      - 8266:8266 # Server Comms Port
+    networks:
+      - media_net
+    restart: unless-stopped
 networks:
   media_net:
     external: true
