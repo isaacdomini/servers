@@ -62,7 +62,9 @@ services:
     restart: unless-stopped
 
   jiotv_go:
-    image: ghcr.io/rabilrbl/jiotv_go
+    image: ghcr.io/jiotv-go/jiotv_go:3.22.0 # project moved from rabilrbl/; old image frozen at 3.9.5
+    volumes:
+      - /mnt/data/jellyfin/jiotv:/app/.jiotv_go
     network_mode: "service:vpn-india" # Must match the new name exactly
     depends_on:
       - vpn-india # Must match the new name exactly
