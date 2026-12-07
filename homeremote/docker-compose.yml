@@ -1,0 +1,12 @@
+services:
+  homeremote:
+    build: .
+    image: homeremote:latest
+    container_name: homeremote
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "8099:8099"
+    volumes:
+      - ./data:/data
+      - ./config.json:/app/config.json:ro
