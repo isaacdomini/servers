@@ -1,0 +1,10 @@
+services:
+  web:
+    build:
+      context: /home/isaac/code/profile
+      dockerfile: Dockerfile
+    image: profile:latest
+    container_name: profile
+    ports:
+      - "1872:80"
+    restart: unless-stopped
